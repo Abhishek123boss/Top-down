@@ -1,0 +1,633 @@
+name: Build Top Down Camera
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write source
+        run: |
+          cat > main.cpp <<'EOF_F'
+          // Top Down Camera for Minecraft Bedrock (Android, LeviLauncher). GPL-3.0.
+          // Camera hook, signatures and layout detection: F5 Camera Noclip / SmoothPerspective (Batu),
+          // via atustir/Freecam. Not confirmed on a device.
+          #include <pl/Input.hpp>
+          #include <pl/Logger.hpp>
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/memory/Hook.hpp>
+          #include <pl/memory/Signature.hpp>
+          #include <nlohmann/json.hpp>
+          #include <EGL/egl.h>
+          #include <dlfcn.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <algorithm>
+          #include <atomic>
+          #include <cmath>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <cstring>
+          #include <filesystem>
+          #include <fstream>
+          #include <mutex>
+          #include <string>
+          #include <string_view>
+          #include <vector>
+          #include <sys/syscall.h>
+          #include <sys/uio.h>
+          #include <unistd.h>
+          #include <cerrno>
+          #include <cstddef>
+          #include <cstdint>
+          #include <cstring>
+
+          namespace fc {
+
+          // Reads/writes through the kernel so a stale pointer fails instead of crashing.
+          inline bool safeCopy(void *to, const void *from, std::size_t size, bool write) {
+              if (!to || !from) return false;
+              struct iovec local { write ? const_cast<void *>(from) : to, size };
+              struct iovec remote { write ? to : const_cast<void *>(from), size };
+              const long n = syscall(write ? SYS_process_vm_writev : SYS_process_vm_readv, getpid(), &local, 1UL, &remote, 1UL, 0UL);
+              if (n == static_cast<long>(size)) return true;
+              if (n >= 0 || errno == EFAULT) return false;
+              if (errno != ENOSYS && errno != EPERM) return false;
+              const auto value = reinterpret_cast<std::uintptr_t>(write ? to : from);
+              if (value < 0x10000 || (value & 0x3) != 0) return false;
+              std::memcpy(to, from, size);
+              return true;
+          }
+          inline bool safeRead(const void *address, void *out, std::size_t size) { return safeCopy(out, address, size, false); }
+          inline bool safeWrite(void *address, const void *in, std::size_t size) { return safeCopy(address, in, size, true); }
+
+          template <typename T>
+          T readAt(const void *base, std::size_t offset) {
+              T value{};
+              if (base) safeRead(static_cast<const char *>(base) + offset, &value, sizeof(T));
+              return value;
+          }
+
+          }  // namespace fc
+
+          namespace f5nc::sig {
+
+          // void setupCamera(void* camera, void* renderContext, float)
+          // The game function that builds the third-person camera and its view matrix.
+          inline constexpr std::string_view SetupCamera =
+              "FF 03 04 D1 EE 3B 00 FD ED 33 08 6D EB 2B 09 6D E9 23 0A 6D FD 7B 0B A9 FA 67 0C A9 F8 5F 0D A9 F6 57 0E A9 F4 4F 0F A9 FD C3 02 91 59 D0 3B D5 F3 03 00 AA E0 03 01 AA 28 17 40 F9 F7 03 01 AA";
+
+          // float* matrixTop(void* renderContext): returns the current view matrix (16 floats).
+          inline constexpr std::string_view MatrixTop =
+              "0A ?? 42 A9 E8 03 00 AA 0B 04 40 F9 29 01 0A 8B";
+
+          // void cameraDeps(void* renderContext): SmoothPerspective calls this after it edits the
+          // matrix, so this mod does the same.
+          inline constexpr std::string_view CameraDeps =
+              "FF 43 05 D1 FD 7B 11 A9 FC 93 00 F9 F6 57 13 A9 F4 4F 14 A9 FD 43 04 91 55 D0 3B D5 F3 03 00 AA A8 16 40 F9 A8 83 1F F8 ?? ?? ?? ?? E8 03 01 91 ?? ?? ?? ?? E0 07 42 AD 76 F2 04 91 E3 33 40 FD";
+
+          }  // namespace f5nc::sig
+
+          // Camera object offsets as they are in 1.26.52 (the base values). main.cpp reads the real
+          // ones out of setupCamera itself, because they differ between builds: in 1.26.66.1 every one
+          // of them is 8 bytes lower.
+          namespace f5nc::off {
+          inline constexpr std::size_t PointABase = 0x61c;      // float[3]
+          inline constexpr std::size_t PointBBase = 0x628;      // float[3]; |B - A| is the camera distance
+          inline constexpr std::size_t OwnerBase = 0x1100;     // pointer used to read the perspective
+          inline constexpr std::size_t OwnerSlot = 0x578;      // vtable byte offset: owner -> inner
+          inline constexpr std::size_t InnerSlot = 0x3c8;      // vtable byte offset: inner -> int perspective
+          inline constexpr std::size_t ViewCopyBase = 0xef0;   // game's copy of the view matrix z translation
+          inline constexpr std::size_t MatrixZ = 14;           // index of the z translation in the matrix
+          }  // namespace f5nc::off
+
+
+          namespace {
+          constexpr const char *kLibrary = "libminecraftpe.so";
+          constexpr float kDeg = 3.14159265f / 180.0f;
+
+          struct Setting { const char *key, *label; std::atomic<float> value; float min, max; };
+          Setting gSettings[] = {{"angle", "Camera Angle (90 = straight down)", 55.0f, 20.0f, 90.0f},
+                                 {"distance", "Camera Distance (blocks)", 14.0f, 4.0f, 50.0f},
+                                 {"height", "Look-At Height Offset", 0.0f, -5.0f, 5.0f},
+                                 {"direction", "Locked Direction (degrees)", 0.0f, 0.0f, 360.0f}};
+          enum { kAngle, kDistance, kHeight, kDirection };
+          std::atomic_bool gRuntimeEnabled{false}, gMaster{true}, gLock{false};
+          std::atomic_bool gGameLoaded{false}, gInstalled{false};
+          std::mutex gInstallMutex, gConfigMutex;
+          thread_local bool gInsideDlopenResolve = false;
+          std::string gModId;
+          std::filesystem::path gConfigPath;
+
+          using SetupCameraFn = void (*)(void *, void *, float);
+          using MatrixTopFn = float *(*)(void *);
+          using CameraDepsFn = void (*)(void *);
+          using DlopenFn = void *(*)(const char *, int);
+          SetupCameraFn gSetupCameraOriginal = nullptr;
+          MatrixTopFn gMatrixTop = nullptr;
+          CameraDepsFn gCameraDeps = nullptr;
+          DlopenFn gDlopenOriginal = nullptr;
+
+          pl::log::Logger &logger() { return pl::log::Logger::getOrCreate("TopDown"); }
+
+          std::atomic_int gDiagLines{0};
+          void diag(const char *text) {
+              logger().error("DIAG: {}", std::string(text));
+              if (gDiagLines.fetch_add(1) > 200) return;
+              const auto append = [&](const std::string &path) {
+                  if (FILE *f = std::fopen(path.c_str(), "a")) { std::fputs(text, f); std::fputc('\n', f); std::fclose(f); }
+              };
+              if (!gConfigPath.empty()) append((gConfigPath.parent_path() / "diag.txt").string());
+              append("/storage/emulated/0/Download/TopDown-diag.txt");
+          }
+          template <typename T> T *field(void *base, std::size_t off) { return reinterpret_cast<T *>(static_cast<char *>(base) + off); }
+          // ---- layout detection -----------------------------------------------------
+          // The camera object is laid out differently in different game builds: between 1.26.52 and
+          // 1.26.66.1 the fields moved by 8 bytes (1.26.70.3 is back to the 1.26.52 values). Instead of trusting a fixed number, the offsets are
+          // read out of the game's own setupCamera code (same method as the F5 Camera Noclip mod).
+          std::size_t gViewCopyOffset = 0;  // where setupCamera keeps its copy of the view matrix z (element 14)
+          std::size_t gOwnerOffset = 0;
+          std::size_t gPointAOffset = 0;  // camera world position (x, y, z floats)
+          std::size_t gPointBOffset = 0;
+
+          constexpr std::size_t kViewMatrixZ = 0x38;  // byte offset of element 14 inside a 4x4 float matrix
+
+          bool detectLayout(std::uintptr_t setupCamera) {
+              const auto *code = reinterpret_cast<const std::uint32_t *>(setupCamera);
+              constexpr std::size_t kWords = 0x700 / 4;
+
+              std::size_t pairOffset = 0;   // from: ldr s<n>, [x21, #0x38] ; str s<n>, [x19, #offset]
+              std::size_t ownerOffset = 0;  // from: ldr x<n>, [x19, #0x1100 or 0x10f8]
+              for (std::size_t i = 0; i + 1 < kWords; ++i) {
+                  const std::uint32_t w = code[i];
+                  if (!pairOffset && (w & 0xFFC003E0u) == (0xBD400000u | (21u << 5)) && ((w >> 10) & 0xFFFu) == (0x38u / 4u)) {
+                      const std::uint32_t n = code[i + 1];
+                      if ((n & 0xFFC003E0u) == (0xBD000000u | (19u << 5)) && (n & 0x1Fu) == (w & 0x1Fu)) {
+                          pairOffset = ((n >> 10) & 0xFFFu) * 4u;
+                      }
+                  }
+                  if (!ownerOffset && (w & 0xFFC003E0u) == (0xF9400000u | (19u << 5))) {
+                      const std::size_t imm = ((w >> 10) & 0xFFFu) * 8u;
+                      if (imm == f5nc::off::OwnerBase || imm == f5nc::off::OwnerBase - 8) ownerOffset = imm;
+                  }
+              }
+              if (!ownerOffset) return false;
+
+              const std::size_t shift = ownerOffset - f5nc::off::OwnerBase;  // 0 or -8 (wraps, still exact)
+              gOwnerOffset = ownerOffset;
+              gPointAOffset = f5nc::off::PointABase + shift;
+              gPointBOffset = f5nc::off::PointBBase + shift;
+              gViewCopyOffset = (pairOffset >= 0xE00 && pairOffset <= 0x1000) ? pairOffset : f5nc::off::ViewCopyBase + shift;
+              char line[200];
+              std::snprintf(line, sizeof(line), "layout owner=%#zx pointA=%#zx pointB=%#zx viewCopy=%#zx (pair=%#zx)",
+                            gOwnerOffset, gPointAOffset, gPointBOffset, gViewCopyOffset, pairOffset);
+              diag(line);
+              return gViewCopyOffset >= 0xE00 && gViewCopyOffset <= 0x1000 && (gViewCopyOffset & 3) == 0;
+          }
+
+
+          // ---- tap to aim -------------------------------------------------------------
+          // LocalPlayer signature from BedrockTools (MIT, RadiantByte).
+          inline constexpr std::string_view LocalPlayer =
+              "?? ?? ?? D1 ?? ?? ?? A9 ?? ?? ?? F9 ?? ?? ?? 91 53 D0 3B D5 E8 03 00 AA ?? ?? ?? 91 ?? ?? ?? F9 ?? ?? ?? 91 ?? ?? ?? F8 ?? ?? ?? ?? ?? ?? ?? 91 ?? ?? ?? ?? ?? ?? ?? 36 ?? ?? ?? 91 ?? ?? ?? 52 ?? ?? ?? ?? ?? ?? ?? ?? E0 03 1F AA ?? ?? ?? F9 ?? ?? ?? F8 1F 01 09 EB ?? ?? ?? 54 ?? ?? ?? A9 ?? ?? ?? F9 ?? ?? ?? 91 C0 03 5F D6 ?? ?? ?? ?? C0 03 5F D6 C0 03 5F D6 ?? ?? ?? A9 ?? ?? ?? F9";
+          std::atomic_bool gAim{false};
+          std::atomic<float> gFov{70.0f}, gLockedYaw{0.0f};
+          std::atomic<float> gScreenW{0.0f}, gScreenH{0.0f}, gTapX{0.0f}, gTapY{0.0f};
+          std::atomic_bool gTapped{false}, gNeedYaw{true};
+          std::uintptr_t gLocalPlayerFn = 0;
+
+          // Only taps in the middle of the screen aim, so the joystick and buttons keep working.
+          bool onTouch(const pl::input::TouchEvent &e) {
+              static int id = -1;
+              static float x0 = 0, y0 = 0;
+              const float w = gScreenW.load(), h = gScreenH.load();
+              if (!gRuntimeEnabled.load() || !gMaster.load() || !gAim.load() || w <= 0 || h <= 0) { id = -1; return false; }
+              if (e.action == 0 || e.action == 5) {
+                  if (id != -1 && e.action != 0) return false;
+                  if (e.x < w * 0.22f || e.x > w * 0.78f || e.y < h * 0.12f || e.y > h * 0.72f) { id = -1; return false; }
+                  id = e.pointerId; x0 = e.x; y0 = e.y;
+                  return true;
+              }
+              if (id == -1 || e.pointerId != id) return false;
+              if (e.action == 1 || e.action == 6) {
+                  if (std::fabs(e.x - x0) < w * 0.03f && std::fabs(e.y - y0) < w * 0.03f) {
+                      gTapX = e.x; gTapY = e.y; gTapped = true;
+                  }
+                  id = -1;
+              } else if (e.action == 3) id = -1;
+              return true;
+          }
+
+          // Turns the player so the game's own crosshair points at the tapped spot on the ground.
+          void aimAt(void *camera, const float *eye, const float (&axis)[3][3], float dist, float height) {
+              const float w = gScreenW.load(), h = gScreenH.load();
+              const float t = std::tan(gFov.load() * kDeg * 0.5f);
+              const float nx = (2.0f * gTapX.load() / w - 1.0f) * t * (w / h), ny = (1.0f - 2.0f * gTapY.load() / h) * t;
+              float from[3], dir[3];
+              for (int i = 0; i < 3; ++i) {
+                  from[i] = eye[i] + (i == 1 ? height : 0.0f) + axis[2][i] * dist;
+                  dir[i] = -axis[2][i] + axis[0][i] * nx + axis[1][i] * ny;
+              }
+              if (dir[1] > -0.01f) { diag("tap is above the ground"); return; }
+              const float k = (eye[1] - 1.62f - from[1]) / dir[1];
+              const float dx = from[0] + dir[0] * k - eye[0], dz = from[2] + dir[2] * k - eye[2];
+              const float flat = std::sqrt(dx * dx + dz * dz);
+              const float yaw = std::atan2(-dx, dz) / kDeg, pitch = std::atan2(1.62f, flat) / kDeg;
+
+              void *client = nullptr;
+              if (!fc::safeRead(field<void *>(camera, gOwnerOffset), &client, sizeof(client)) || !client) return;
+              const void *table = fc::readAt<void *>(client, 0);
+              const void *fn = table ? fc::readAt<void *>(table, 0x70) : nullptr;
+              if (!gLocalPlayerFn || reinterpret_cast<std::uintptr_t>(fn) != gLocalPlayerFn) { diag("aim: player not found"); return; }
+              void *player = reinterpret_cast<void *(*)(void *)>(gLocalPlayerFn)(client);
+              void *rot = player ? fc::readAt<void *>(player, 0x240) : nullptr;
+              const float values[4] = {pitch, yaw, pitch, yaw};
+              const bool ok = rot && fc::safeWrite(rot, values, sizeof(values));
+              char line[160];
+              std::snprintf(line, sizeof(line), "aim %.1f blocks away, yaw %.1f pitch %.1f, written=%d", flat, yaw, pitch, ok);
+              diag(line);
+          }
+
+          // ---- camera ----------------------------------------------------------------
+          void setupCameraDetour(void *camera, void *context, float extra) {
+              if (gSetupCameraOriginal) gSetupCameraOriginal(camera, context, extra);
+              if (!camera || !context || !gRuntimeEnabled.load() || !gMaster.load()) return;
+              EGLint w = 0, h = 0;
+              if (eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_WIDTH, &w) &&
+                  eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_HEIGHT, &h)) {
+                  gScreenW = static_cast<float>(w); gScreenH = static_cast<float>(h);
+              }
+              float a[3], b[3];
+              if (!fc::safeRead(field<float>(camera, gPointAOffset), a, sizeof(a))) return;
+              if (!fc::safeRead(field<float>(camera, gPointBOffset), b, sizeof(b))) return;
+              float *m = gMatrixTop(context);
+              if (!m || !std::isfinite(a[0] + a[1] + a[2])) return;
+
+              // Orbit around the player: point B when it is a sane distance from the camera, else the camera.
+              float target[3] = {a[0], a[1], a[2]};
+              const float d2 = (b[0]-a[0])*(b[0]-a[0]) + (b[1]-a[1])*(b[1]-a[1]) + (b[2]-a[2])*(b[2]-a[2]);
+              if (std::isfinite(d2) && d2 < 144.0f) std::memcpy(target, b, sizeof(target));
+              const float eye[3] = {target[0], target[1], target[2]};
+              target[1] += gSettings[kHeight].value.load();
+
+              // Horizontal right axis: from the game's view (follows your look) or the locked direction.
+              float rx = m[0], rz = m[8];
+              if (gAim.load() && !gLock.load()) {
+                  if (gNeedYaw.exchange(false)) gLockedYaw = std::atan2(rz, rx) / kDeg;
+              }
+              if (gLock.load() || gAim.load()) {
+                  const float yaw = (gLock.load() ? gSettings[kDirection].value.load() : gLockedYaw.load()) * kDeg;
+                  rx = std::cos(yaw); rz = std::sin(yaw);
+              }
+              const float len = std::sqrt(rx*rx + rz*rz);
+              if (!(len > 1.0e-4f)) return;
+              rx /= len; rz /= len;
+              const float fx = rz, fz = -rx;  // horizontal forward
+              const float p = gSettings[kAngle].value.load() * kDeg, c = std::cos(p), s = std::sin(p);
+              const float axis[3][3] = {{rx, 0.0f, rz},               // right
+                                        {fx * s, c, fz * s},          // up
+                                        {-fx * c, s, -fz * c}};       // backwards
+              const float dist = gSettings[kDistance].value.load();
+              if (gAim.load() && gTapped.exchange(false))
+                  aimAt(camera, eye, axis, dist, gSettings[kHeight].value.load());
+              float offset[3];
+              for (int i = 0; i < 3; ++i) offset[i] = target[i] + axis[2][i] * dist - a[i];
+
+              float *copy = field<float>(camera, gViewCopyOffset - 0x38);
+              float stored[12];
+              bool full = fc::safeRead(copy, stored, sizeof(stored));
+              for (int i = 0; full && i < 12; ++i) full = std::fabs(stored[i] - m[i]) < 1.0e-3f;
+
+              for (int row = 0; row < 3; ++row) {
+                  for (int col = 0; col < 3; ++col) m[col * 4 + row] = axis[row][col];
+                  m[12 + row] = -(axis[row][0]*offset[0] + axis[row][1]*offset[1] + axis[row][2]*offset[2]);
+              }
+              if (full) std::memcpy(copy, m, 14 * sizeof(float));
+              *field<float>(camera, gViewCopyOffset) = m[14];
+              if (gCameraDeps) gCameraDeps(context);
+
+              static std::atomic_int calls{0};
+              const int call = calls.fetch_add(1);
+              if (call % 600 == 0 && call < 6000) {
+                  char line[200];
+                  std::snprintf(line, sizeof(line), "cam=%.2f,%.2f,%.2f b=%.2f,%.2f,%.2f copy=%d", a[0], a[1], a[2], b[0], b[1], b[2], full);
+                  diag(line);
+              }
+          }
+
+          // ---- settings --------------------------------------------------------------
+          void saveConfig() {
+              std::lock_guard lock(gConfigMutex);
+              if (gConfigPath.empty()) return;
+              try {
+                  nlohmann::json j;
+                  j["master"] = gMaster.load();
+                  j["lock"] = gLock.load();
+                  j["aim"] = gAim.load();
+                  j["fov"] = gFov.load();
+                  for (auto &s : gSettings) j[s.key] = s.value.load();
+                  std::error_code ec;
+                  std::filesystem::create_directories(gConfigPath.parent_path(), ec);
+                  std::ofstream out(gConfigPath, std::ios::trunc);
+                  out << j.dump(2);
+              } catch (...) {}
+          }
+          void loadConfig() {
+              std::lock_guard lock(gConfigMutex);
+              try {
+                  std::ifstream in(gConfigPath);
+                  if (!in) return;
+                  const auto j = nlohmann::json::parse(in);
+                  gMaster = j.value("master", true);
+                  gLock = j.value("lock", false);
+                  gAim = j.value("aim", false);
+                  gFov = std::clamp(j.value("fov", 70.0f), 30.0f, 110.0f);
+                  for (auto &s : gSettings) s.value = std::clamp(j.value(s.key, s.value.load()), s.min, s.max);
+              } catch (...) {}
+          }
+          void onToggle(std::string_view, bool enabled) { gMaster = enabled; saveConfig(); }
+          void onConfig(std::string_view, std::string_view key, std::string_view value) {
+              const std::string text(value);
+              if (key == "lock") gLock = text == "true" || text == "1";
+              if (key == "aim") { gAim = text == "true" || text == "1"; gNeedYaw = true; gTapped = false; }
+              if (key == "fov") {
+                  const float v = std::strtof(text.c_str(), nullptr);
+                  if (std::isfinite(v)) gFov = std::clamp(v, 30.0f, 110.0f);
+              }
+              for (auto &s : gSettings) {
+                  if (key != s.key) continue;
+                  char *end = nullptr;
+                  const float v = std::strtof(text.c_str(), &end);
+                  if (end != text.c_str() && std::isfinite(v)) s.value = std::clamp(v, s.min, s.max);
+              }
+              saveConfig();
+          }
+          void registerMenu() {
+              pl::modmenu::ModuleBuilder builder("topdown.camera", "Top Down Camera");
+              builder.description("Dungeons-style camera. Look slightly down in game so the ground loads.")
+                  .modId(gModId).defaultEnabled(gMaster.load()).onToggle(onToggle).onConfigChanged(onConfig);
+              for (auto &s : gSettings) {
+                  builder.config(s.key, s.label, pl::modmenu::ConfigType::SliderFloat, std::to_string(s.value.load()),
+                                 std::to_string(s.min), std::to_string(s.max), "");
+              }
+              builder.config("lock", "Lock Direction", pl::modmenu::ConfigType::Toggle, gLock.load() ? "true" : "false", "", "", "");
+              builder.config("aim", "Tap To Aim", pl::modmenu::ConfigType::Toggle, gAim.load() ? "true" : "false", "", "", "");
+              builder.config("fov", "Aim Calibration (match your game FOV)", pl::modmenu::ConfigType::SliderFloat,
+                             std::to_string(gFov.load()), "30", "110", "");
+              if (!builder.registerModule()) logger().error("mod menu registration failed");
+          }
+
+          // ---- hook installation -------------------------------------------------------
+          void install() {
+              std::lock_guard lock(gInstallMutex);
+              if (gInstalled.exchange(true)) return;
+              gInsideDlopenResolve = true;
+              registerMenu();
+              std::vector<std::string> patterns{std::string(f5nc::sig::SetupCamera), std::string(f5nc::sig::MatrixTop),
+                                                std::string(f5nc::sig::CameraDeps), std::string(LocalPlayer)};
+              const auto resolved = pl::memory::resolveSignatures(patterns, kLibrary);
+              const auto find = [&](std::string_view pattern) -> std::uintptr_t {
+                  const auto it = resolved.find(std::string(pattern));
+                  return it != resolved.end() ? it->second : 0;
+              };
+              const auto setup = find(f5nc::sig::SetupCamera), top = find(f5nc::sig::MatrixTop), deps = find(f5nc::sig::CameraDeps);
+              gLocalPlayerFn = find(LocalPlayer);
+              pl::input::registerTouchCallback(onTouch);
+              char line[120];
+              std::snprintf(line, sizeof(line), "signatures setupCamera=%d matrixTop=%d cameraDeps=%d player=%d", setup != 0, top != 0, deps != 0, gLocalPlayerFn != 0);
+              diag(line);
+              if (setup && top && detectLayout(setup)) {
+                  gMatrixTop = reinterpret_cast<MatrixTopFn>(top);
+                  gCameraDeps = reinterpret_cast<CameraDepsFn>(deps);
+                  const int r = pl::memory::hook(reinterpret_cast<void *>(setup), reinterpret_cast<void *>(setupCameraDetour),
+                                                 reinterpret_cast<void **>(&gSetupCameraOriginal));
+                  diag(r == 0 ? "camera hook installed" : "camera hook failed");
+              } else {
+                  diag("camera not supported on this game version; left untouched");
+              }
+              gInsideDlopenResolve = false;
+          }
+          // Minecraft's library is usually not loaded yet when LeviLauncher loads the mod,
+          // so (like BedrockTools) we watch dlopen and install once libminecraftpe.so appears.
+          void *dlopenDetour(const char *filename, int flags) {
+              void *handle = gDlopenOriginal ? gDlopenOriginal(filename, flags) : nullptr;
+              if (handle && filename && std::strstr(filename, kLibrary) && !gInsideDlopenResolve) {
+                  gGameLoaded.store(true, std::memory_order_release);
+                  if (gRuntimeEnabled.load(std::memory_order_acquire)) install();
+              }
+              return handle;
+          }
+
+          bool launcherContext() {
+              const int fd = open("/proc/self/cmdline", O_RDONLY);
+              if (fd < 0) return false;
+              char command[256]{};
+              const auto size = read(fd, command, sizeof(command) - 1);
+              close(fd);
+              if (size <= 0) return false;
+              return std::strcmp(command, "org.levimc.launcher") == 0 ||
+                     std::strcmp(command, "org.levimc.launcher:minecraft") == 0 ||
+                     std::strcmp(command, "com.mojang.minecraftpe") == 0;
+          }
+
+          bool gameAlreadyLoaded() {
+              void *handle = dlopen(kLibrary, RTLD_NOW | RTLD_NOLOAD);
+              if (!handle) return false;
+              dlclose(handle);
+              return true;
+          }
+
+          }  // namespace
+
+          class TopDownMod {
+          public:
+              static TopDownMod &instance() { static TopDownMod mod; return mod; }
+              bool load(pl::mod::ModContext &context) {
+                  gModId = context.id();
+                  gConfigPath = context.configDir() / "config.json";
+                  loadConfig();
+                  if (!launcherContext() || gameAlreadyLoaded()) return true;
+                  if (void *libdl = dlopen("libdl.so", RTLD_NOW)) {
+                      if (void *symbol = dlsym(libdl, "dlopen"))
+                          pl::memory::hook(symbol, reinterpret_cast<void *>(dlopenDetour), reinterpret_cast<void **>(&gDlopenOriginal));
+                      dlclose(libdl);
+                  }
+                  return true;
+              }
+              bool enable(pl::mod::ModContext &) {
+                  gRuntimeEnabled = true;
+                  if (launcherContext() && (gGameLoaded.load() || gameAlreadyLoaded())) install();
+                  return true;
+              }
+              bool disable(pl::mod::ModContext &) { gRuntimeEnabled = false; saveConfig(); return true; }
+              bool unload(pl::mod::ModContext &) { gRuntimeEnabled = false; return true; }
+          };
+          PL_REGISTER_MOD(TopDownMod, TopDownMod::instance())
+          EOF_F
+          cat > xmake.lua <<'EOF_F'
+          -- TopDownCamera: LeviLauncher native mod (Android arm64).
+          -- Works with the files in src/ and scripts/ (as in the zip) or with everything in the repo root
+          -- (flat upload from a phone). The build stops with an error if main.cpp cannot be found.
+          -- One "cannot match add_files" warning in the log is normal: it is the layout that is not used.
+          --
+          -- Build: xmake f -y -p android -a arm64-v8a -m release --ndk=/path/to/android-ndk-r28c && xmake -y
+          -- Output: build/android/arm64-v8a/release/libTopDownCamera.so and TopDownCamera.levipack
+
+          add_rules("mode.debug", "mode.release")
+          set_policy("package.requires_lock", true)
+
+          package("preloader")
+              set_homepage("https://github.com/LiteLDev/preloader-android")
+              set_description("Preloader Android")
+              add_urls("https://github.com/LiteLDev/preloader-android.git")
+              add_versions("main", "main")
+              add_deps("cmake")
+              on_install("android", function (package)
+                  import("package.tools.cmake").install(package)
+              end)
+          package_end()
+
+          add_requires("preloader")
+          add_requires("nlohmann_json v3.11.3")
+          -- pl/Logger.hpp includes <fmt/format.h>. glm and entt are listed because the BedrockTools build
+          -- (same preloader) has them and other pl headers may pull them in; they are header-only and harmless.
+          add_requires("fmt", "glm", "entt")
+
+          target("TopDownCamera")
+              set_kind("shared")
+              set_languages("c++20")
+              set_strip("all")
+
+              add_files("*.cpp")
+              add_includedirs("src")
+              add_includedirs(".")
+              add_packages("preloader", "nlohmann_json", "fmt", "glm", "entt")
+
+              if is_plat("android") then
+                  add_cxflags("-fPIC", "-fno-rtti", {force = true})
+                  add_links("android", "log", "GLESv3", "EGL")
+              end
+
+              -- Stop early instead of producing an empty library when main.cpp is not in the repo.
+              on_load(function (target)
+                  local found = os.isfile(path.join(os.projectdir(), "src", "main.cpp"))
+                      or os.isfile(path.join(os.projectdir(), "main.cpp"))
+                  assert(found, "main.cpp not found: put it in src/ or in the repo root")
+              end)
+
+              -- Package libTopDownCamera.so + manifest.json into TopDownCamera.levipack next to the library.
+              after_build(function (target)
+                  if not target:is_plat("android") then
+                      return
+                  end
+                  import("lib.detect.find_tool")
+                  local script = path.join(os.projectdir(), "scripts", "package_levipack.py")
+                  if not os.isfile(script) then
+                      script = path.join(os.projectdir(), "package_levipack.py")
+                  end
+                  assert(os.isfile(script), "package_levipack.py not found: put it in scripts/ or in the repo root")
+                  local python = find_tool("python3") or find_tool("python")
+                  local args = {}
+                  if not python then
+                      python = find_tool("py")
+                      args = {"-3"}
+                  end
+                  assert(python, "Python 3 is required to package the .levipack")
+                  table.insert(args, script)
+                  table.insert(args, "--library")
+                  table.insert(args, target:targetfile())
+                  table.insert(args, "--output")
+                  table.insert(args, path.join(target:targetdir(), "TopDownCamera.levipack"))
+                  os.vrunv(python.program, args)
+              end)
+          EOF_F
+          cat > package_levipack.py <<'EOF_F'
+          """Package the TopDownCamera library into a .levipack (a zip with manifest.json + the library).
+
+          Adapted from BedrockTools' scripts/package_levipack.py and the F5 Camera Noclip packager.
+
+          Usage: python package_levipack.py --library build/.../libTopDownCamera.so --output dist/TopDownCamera-1.0.0.levipack
+          The entry name in the manifest is the file name of the library you pass in, so it works whatever
+          the xmake target is called (libTopDownCamera.so is the expected name).
+          """
+          import argparse
+          import json
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          VERSION = "0.2.0"
+
+
+          def make_manifest(library_name: str) -> dict:
+              return {
+                  "type": "preload-native",
+                  "name": "Top Down Camera",
+                  "author": "Abhishek123boss",
+                  "description": "Dungeons-style top-down camera with adjustable angle and distance.",
+                  "version": VERSION,
+                  "entry": library_name,
+                  "minecraft_versions": ["1.26.*"],
+                  "overwrite_files": [],
+                  "overwrite_folders": [],
+              }
+
+
+          def write_package(library: Path, output: Path) -> None:
+              if not library.is_file():
+                  raise FileNotFoundError(f"Library not found: {library}")
+              if library.suffix != ".so":
+                  raise ValueError(f"Expected a .so library, got {library.name}")
+
+              manifest = make_manifest(library.name)
+              output.parent.mkdir(parents=True, exist_ok=True)
+              if output.exists():
+                  output.unlink()
+
+              manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+              with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+                  archive.writestr("manifest.json", manifest_bytes)
+                  archive.write(library, library.name)
+
+              with zipfile.ZipFile(output, "r") as archive:
+                  if set(archive.namelist()) != {"manifest.json", library.name}:
+                      raise RuntimeError(f"Unexpected package entries: {sorted(archive.namelist())}")
+                  if json.loads(archive.read("manifest.json")) != manifest:
+                      raise RuntimeError("Manifest verification failed")
+                  if archive.getinfo(library.name).file_size != library.stat().st_size:
+                      raise RuntimeError("Library verification failed")
+
+
+          def main() -> int:
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--library", required=True, type=Path)
+              parser.add_argument("--output", required=True, type=Path)
+              args = parser.parse_args()
+              try:
+                  write_package(args.library.resolve(), args.output.resolve())
+              except Exception as error:
+                  print(error, file=sys.stderr)
+                  return 1
+              print(args.output.resolve())
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          EOF_F
+      - name: Install Android NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+      - name: Build
+        run: |
+          xmake f -y -p android -a arm64-v8a -m release --ndk="$ANDROID_HOME/ndk/28.2.13676358"
+          xmake -y -v
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TopDownCamera
+          path: build/android/arm64-v8a/release/TopDownCamera.levipack
