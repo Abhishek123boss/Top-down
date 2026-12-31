@@ -192,7 +192,8 @@ jobs:
           // LocalPlayer signature from BedrockTools (MIT, RadiantByte).
           inline constexpr std::string_view LocalPlayer =
               "?? ?? ?? D1 ?? ?? ?? A9 ?? ?? ?? F9 ?? ?? ?? 91 53 D0 3B D5 E8 03 00 AA ?? ?? ?? 91 ?? ?? ?? F9 ?? ?? ?? 91 ?? ?? ?? F8 ?? ?? ?? ?? ?? ?? ?? 91 ?? ?? ?? ?? ?? ?? ?? 36 ?? ?? ?? 91 ?? ?? ?? 52 ?? ?? ?? ?? ?? ?? ?? ?? E0 03 1F AA ?? ?? ?? F9 ?? ?? ?? F8 1F 01 09 EB ?? ?? ?? 54 ?? ?? ?? A9 ?? ?? ?? F9 ?? ?? ?? 91 C0 03 5F D6 ?? ?? ?? ?? C0 03 5F D6 C0 03 5F D6 ?? ?? ?? A9 ?? ?? ?? F9";
-          std::atomic_bool gAim{false};
+          std::atomic_bool gAim{false}, gMarker{true}, gCut{false};
+          std::atomic<float> gCutGap{3.0f};
           std::atomic<float> gFov{70.0f}, gLockedYaw{0.0f};
           std::atomic<float> gScreenW{0.0f}, gScreenH{0.0f}, gTapX{0.0f}, gTapY{0.0f};
           std::atomic_bool gTapped{false}, gNeedYaw{true};
@@ -250,10 +251,46 @@ jobs:
               diag(line);
           }
 
+          // ---- block marker ------------------------------------------------------------
+          // The game's outline disappears when nothing is in reach, so this draws one over the screen for
+          // the ground block (at foot level) that you are looking towards.
+          constexpr const char *kModule = "topdown.camera";
+          void clearMarker() { pl::modmenu::submitDrawCommands(kModule, {}); }
+          void drawMarker(const float *eye, const float *look, const float *cam, const float (&axis)[3][3]) {
+              const auto size = pl::modmenu::getHudSurfaceSize();
+              if (!gMarker.load() || size.width <= 0 || size.height <= 0) { clearMarker(); return; }
+              const float ground = eye[1] - 1.62f;
+              float reach = 5.0f;
+              if (look[1] < -0.01f) reach = std::min(reach, (ground - eye[1]) / look[1]);
+              const float bx = std::floor(eye[0] + look[0] * reach), bz = std::floor(eye[2] + look[2] * reach);
+              const float corner[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+              const float t = std::tan(gFov.load() * kDeg * 0.5f), aspect = size.width / size.height;
+              float sx[4], sy[4];
+              for (int c = 0; c < 4; ++c) {
+                  const float v[3] = {bx + corner[c][0] - cam[0], ground - cam[1], bz + corner[c][1] - cam[2]};
+                  float p[3];
+                  for (int r = 0; r < 3; ++r) p[r] = v[0]*axis[r][0] + v[1]*axis[r][1] + v[2]*axis[r][2];
+                  const float depth = -p[2];
+                  if (depth < 0.1f) { clearMarker(); return; }
+                  sx[c] = (p[0] / (depth * t * aspect) + 1.0f) * 0.5f * size.width;
+                  sy[c] = (1.0f - p[1] / (depth * t)) * 0.5f * size.height;
+              }
+              pl::modmenu::DrawCommand lines[4];
+              for (int c = 0; c < 4; ++c) {
+                  lines[c].type = pl::modmenu::DrawCommandType::Line;
+                  lines[c].x = sx[c]; lines[c].y = sy[c];
+                  lines[c].w = sx[(c + 1) % 4]; lines[c].h = sy[(c + 1) % 4];
+                  lines[c].color = 0xFFFFEB3Bu;
+                  lines[c].size = 4.0f;
+              }
+              pl::modmenu::submitDrawCommands(kModule, lines);
+          }
+
           // ---- camera ----------------------------------------------------------------
           void setupCameraDetour(void *camera, void *context, float extra) {
               if (gSetupCameraOriginal) gSetupCameraOriginal(camera, context, extra);
-              if (!camera || !context || !gRuntimeEnabled.load() || !gMaster.load()) return;
+              if (!camera || !context) return;
+              if (!gRuntimeEnabled.load() || !gMaster.load()) { clearMarker(); return; }
               EGLint w = 0, h = 0;
               if (eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_WIDTH, &w) &&
                   eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_HEIGHT, &h)) {
@@ -268,7 +305,11 @@ jobs:
               // Orbit around the player: point B when it is a sane distance from the camera, else the camera.
               float target[3] = {a[0], a[1], a[2]};
               const float d2 = (b[0]-a[0])*(b[0]-a[0]) + (b[1]-a[1])*(b[1]-a[1]) + (b[2]-a[2])*(b[2]-a[2]);
-              if (std::isfinite(d2) && d2 < 144.0f) std::memcpy(target, b, sizeof(target));
+              // The pivot is the point in front of the game's camera. A and B can be either way round, and
+              // orbiting the camera instead of the player makes the view swing when you turn.
+              const float ahead = (a[0]-b[0])*m[2] + (a[1]-b[1])*m[6] + (a[2]-b[2])*m[10];
+              if (std::isfinite(d2) && d2 < 144.0f && ahead > 0.0f) std::memcpy(target, b, sizeof(target));
+              const float look[3] = {-m[2], -m[6], -m[10]};  // read before the matrix is replaced
               const float eye[3] = {target[0], target[1], target[2]};
               target[1] += gSettings[kHeight].value.load();
 
@@ -292,6 +333,9 @@ jobs:
               const float dist = gSettings[kDistance].value.load();
               if (gAim.load() && gTapped.exchange(false))
                   aimAt(camera, eye, axis, dist, gSettings[kHeight].value.load());
+              float cam[3];
+              for (int i = 0; i < 3; ++i) cam[i] = target[i] + axis[2][i] * dist;
+              drawMarker(eye, look, cam, axis);
               float offset[3];
               for (int i = 0; i < 3; ++i) offset[i] = target[i] + axis[2][i] * dist - a[i];
 
@@ -307,6 +351,17 @@ jobs:
               if (full) std::memcpy(copy, m, 14 * sizeof(float));
               *field<float>(camera, gViewCopyOffset) = m[14];
               if (gCameraDeps) gCameraDeps(context);
+
+              // Cutaway: shrinking the whole view by k leaves the picture the same, but moves the game's
+              // near clip plane from about 0.025 blocks out to 0.025 / k blocks. Everything closer to the
+              // camera than that (roofs, leaves) is not drawn. Done after cameraDeps so culling is unchanged.
+              const float plane = dist - gCutGap.load();
+              if (gCut.load() && plane > 0.5f) {
+                  const float k = 0.025f / plane;
+                  for (int i = 0; i < 15; ++i) if (i % 4 != 3) m[i] *= k;
+                  if (full) std::memcpy(copy, m, 14 * sizeof(float));
+                  *field<float>(camera, gViewCopyOffset) = m[14];
+              }
 
               static std::atomic_int calls{0};
               const int call = calls.fetch_add(1);
@@ -326,6 +381,9 @@ jobs:
                   j["master"] = gMaster.load();
                   j["lock"] = gLock.load();
                   j["aim"] = gAim.load();
+                  j["marker"] = gMarker.load();
+                  j["cut"] = gCut.load();
+                  j["cutgap"] = gCutGap.load();
                   j["fov"] = gFov.load();
                   for (auto &s : gSettings) j[s.key] = s.value.load();
                   std::error_code ec;
@@ -343,6 +401,9 @@ jobs:
                   gMaster = j.value("master", true);
                   gLock = j.value("lock", false);
                   gAim = j.value("aim", false);
+                  gMarker = j.value("marker", true);
+                  gCut = j.value("cut", false);
+                  gCutGap = std::clamp(j.value("cutgap", 3.0f), 0.0f, 12.0f);
                   gFov = std::clamp(j.value("fov", 70.0f), 30.0f, 110.0f);
                   for (auto &s : gSettings) s.value = std::clamp(j.value(s.key, s.value.load()), s.min, s.max);
               } catch (...) {}
@@ -352,6 +413,12 @@ jobs:
               const std::string text(value);
               if (key == "lock") gLock = text == "true" || text == "1";
               if (key == "aim") { gAim = text == "true" || text == "1"; gNeedYaw = true; gTapped = false; }
+              if (key == "cut") gCut = text == "true" || text == "1";
+              if (key == "cutgap") {
+                  const float v = std::strtof(text.c_str(), nullptr);
+                  if (std::isfinite(v)) gCutGap = std::clamp(v, 0.0f, 12.0f);
+              }
+              if (key == "marker") gMarker = text == "true" || text == "1";
               if (key == "fov") {
                   const float v = std::strtof(text.c_str(), nullptr);
                   if (std::isfinite(v)) gFov = std::clamp(v, 30.0f, 110.0f);
@@ -373,8 +440,12 @@ jobs:
                                  std::to_string(s.min), std::to_string(s.max), "");
               }
               builder.config("lock", "Lock Direction", pl::modmenu::ConfigType::Toggle, gLock.load() ? "true" : "false", "", "", "");
+              builder.config("cut", "Cutaway (hide roofs and leaves)", pl::modmenu::ConfigType::Toggle, gCut.load() ? "true" : "false", "", "", "");
+              builder.config("cutgap", "Cutaway Gap (smaller cuts more)", pl::modmenu::ConfigType::SliderFloat,
+                             std::to_string(gCutGap.load()), "0", "12", "");
+              builder.config("marker", "Block Marker", pl::modmenu::ConfigType::Toggle, gMarker.load() ? "true" : "false", "", "", "");
               builder.config("aim", "Tap To Aim", pl::modmenu::ConfigType::Toggle, gAim.load() ? "true" : "false", "", "", "");
-              builder.config("fov", "Aim Calibration (match your game FOV)", pl::modmenu::ConfigType::SliderFloat,
+              builder.config("fov", "Marker / Aim Calibration (match game FOV)", pl::modmenu::ConfigType::SliderFloat,
                              std::to_string(gFov.load()), "30", "110", "");
               if (!builder.registerModule()) logger().error("mod menu registration failed");
           }
@@ -558,7 +629,7 @@ jobs:
           import zipfile
           from pathlib import Path
 
-          VERSION = "0.2.0"
+          VERSION = "0.4.0"
 
 
           def make_manifest(library_name: str) -> dict:
