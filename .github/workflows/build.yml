@@ -112,7 +112,7 @@ jobs:
           Setting gSettings[] = {{"angle", "Camera Angle (90 = straight down)", 55.0f, 20.0f, 90.0f},
                                  {"distance", "Camera Distance (blocks)", 14.0f, 4.0f, 50.0f},
                                  {"height", "Look-At Height Offset", 0.0f, -5.0f, 5.0f},
-                                 {"direction", "Locked Direction (degrees)", 0.0f, 0.0f, 360.0f}};
+                                 {"direction", "Turn Locked Camera (degrees)", 0.0f, 0.0f, 360.0f}};
           enum { kAngle, kDistance, kHeight, kDirection };
           std::atomic_bool gRuntimeEnabled{false}, gMaster{true}, gLock{false};
           std::atomic_bool gGameLoaded{false}, gInstalled{false};
@@ -279,18 +279,94 @@ jobs:
               for (int c = 0; c < 4; ++c) {
                   lines[c].type = pl::modmenu::DrawCommandType::Line;
                   lines[c].x = sx[c]; lines[c].y = sy[c];
-                  lines[c].w = sx[(c + 1) % 4]; lines[c].h = sy[(c + 1) % 4];
+                  lines[c].w = sx[(c + 1) % 4] - sx[c]; lines[c].h = sy[(c + 1) % 4] - sy[c];
                   lines[c].color = 0xFFFFEB3Bu;
                   lines[c].size = 4.0f;
               }
               pl::modmenu::submitDrawCommands(kModule, lines);
           }
 
+          // ---- joystick movement -------------------------------------------------------
+          // Turns on the game's own camera-relative movement, where the player faces the way the joystick
+          // is pushed. Component layout and lookup: BedrockTools (MIT, RadiantByte).
+          std::atomic_bool gStick{false};
+          constexpr std::uint16_t kStickFlags = (1u << 9) | (1u << 10);  // camera relative, rotation follows movement
+
+          template <typename T> T peek(const void *base, std::size_t off) { return fc::readAt<T>(base, off); }
+
+          char *moveInput(void *camera) {
+              void *client = nullptr;
+              if (!fc::safeRead(field<void *>(camera, gOwnerOffset), &client, sizeof(client)) || !client) return nullptr;
+              const void *table = peek<void *>(client, 0);
+              const void *fn = table ? peek<void *>(table, 0x70) : nullptr;
+              if (!gLocalPlayerFn || reinterpret_cast<std::uintptr_t>(fn) != gLocalPlayerFn) return nullptr;
+              auto *player = static_cast<char *>(reinterpret_cast<void *(*)(void *)>(gLocalPlayerFn)(client));
+              if (!player) return nullptr;
+              const char *context = player + 0x8;
+              const void *registry = peek<void *>(context, 0x8);
+              if (!registry) return nullptr;
+              const auto *buckets = peek<const std::size_t *>(registry, 0x38), *bucketsEnd = peek<const std::size_t *>(registry, 0x40);
+              const auto *nodes = peek<const char *>(registry, 0x50), *nodesEnd = peek<const char *>(registry, 0x58);
+              if (!buckets || bucketsEnd <= buckets || !nodes || nodesEnd <= nodes) return nullptr;
+              const std::size_t count = bucketsEnd - buckets, nodeCount = (nodesEnd - nodes) / 0x20;
+              if (count & (count - 1)) return nullptr;
+              constexpr std::uint32_t kId = 0x018B1887;
+              std::size_t index = peek<std::size_t>(buckets, ((count - 1) & kId) * sizeof(std::size_t));
+              const void *storage = nullptr;
+              for (std::size_t n = nodeCount; n && index < nodeCount; --n) {
+                  const char *node = nodes + index * 0x20;
+                  if (peek<std::uint32_t>(node, 0x8) == kId) { storage = peek<void *>(node, 0x10); break; }
+                  index = peek<std::size_t>(node, 0);
+              }
+              if (!storage) return nullptr;
+              const auto pageOf = [&](std::size_t begin, std::size_t end, std::size_t i) -> char * {
+                  const auto *first = peek<const char *>(storage, begin), *last = peek<const char *>(storage, end);
+                  if (!first || last <= first || i >= static_cast<std::size_t>(last - first) / sizeof(void *)) return nullptr;
+                  return peek<char *>(first, i * sizeof(void *));
+              };
+              const auto entity = peek<std::uint32_t>(context, 0x10);
+              const std::uint32_t e = entity & 0x3FFFF;
+              const char *sparse = pageOf(0x8, 0x10, e / 2048);
+              if (!sparse) return nullptr;
+              const auto packed = peek<std::uint32_t>(sparse, (e % 2048) * 4);
+              if ((packed ^ (entity & 0xFFFC0000u)) >= 0x3FFFF) return nullptr;
+              const std::uint32_t p = packed & 0x3FFFF;
+              char *payload = pageOf(0x50, 0x58, p / 128);
+              return payload ? payload + (p % 128) * 0x64 : nullptr;
+          }
+
+          void stickMovement(void *camera, bool on, float fx, float fz) {
+              static bool active = false, logged = false;
+              static std::uint16_t before = 0;
+              if (!on && !active) return;
+              char *input = moveInput(camera);
+              std::uint16_t flags = 0;
+              if (!input || !fc::safeRead(input + 0x60, &flags, sizeof(flags))) {
+                  if (on && !logged) { logged = true; diag("joystick: movement input not found"); }
+                  return;
+              }
+              if (on && !active) {
+                  before = flags & kStickFlags;
+                  float o[3] = {};
+                  fc::safeRead(input + 0x54, o, sizeof(o));
+                  char line[160];
+                  std::snprintf(line, sizeof(line), "joystick on: flags=%#x orientation=%.2f,%.2f,%.2f forward=%.2f,%.2f", flags, o[0], o[1], o[2], fx, fz);
+                  diag(line);
+              }
+              active = on;
+              flags = static_cast<std::uint16_t>((flags & ~kStickFlags) | (on ? kStickFlags : before));
+              fc::safeWrite(input + 0x60, &flags, sizeof(flags));
+              if (on) {
+                  const float forward[3] = {fx, 0.0f, fz};
+                  fc::safeWrite(input + 0x54, forward, sizeof(forward));
+              }
+          }
+
           // ---- camera ----------------------------------------------------------------
           void setupCameraDetour(void *camera, void *context, float extra) {
               if (gSetupCameraOriginal) gSetupCameraOriginal(camera, context, extra);
               if (!camera || !context) return;
-              if (!gRuntimeEnabled.load() || !gMaster.load()) { clearMarker(); return; }
+              if (!gRuntimeEnabled.load() || !gMaster.load()) { stickMovement(camera, false, 0, 0); clearMarker(); return; }
               EGLint w = 0, h = 0;
               if (eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_WIDTH, &w) &&
                   eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_HEIGHT, &h)) {
@@ -315,12 +391,12 @@ jobs:
 
               // Horizontal right axis: from the game's view (follows your look) or the locked direction.
               float rx = m[0], rz = m[8];
-              if (gAim.load() && !gLock.load()) {
+              if (gLock.load() || gAim.load() || gStick.load()) {
                   if (gNeedYaw.exchange(false)) gLockedYaw = std::atan2(rz, rx) / kDeg;
-              }
-              if (gLock.load() || gAim.load()) {
-                  const float yaw = (gLock.load() ? gSettings[kDirection].value.load() : gLockedYaw.load()) * kDeg;
+                  const float yaw = (gLockedYaw.load() + (gLock.load() ? gSettings[kDirection].value.load() : 0.0f)) * kDeg;
                   rx = std::cos(yaw); rz = std::sin(yaw);
+              } else {
+                  gNeedYaw = true;
               }
               const float len = std::sqrt(rx*rx + rz*rz);
               if (!(len > 1.0e-4f)) return;
@@ -333,6 +409,7 @@ jobs:
               const float dist = gSettings[kDistance].value.load();
               if (gAim.load() && gTapped.exchange(false))
                   aimAt(camera, eye, axis, dist, gSettings[kHeight].value.load());
+              stickMovement(camera, gStick.load(), fx, fz);
               float cam[3];
               for (int i = 0; i < 3; ++i) cam[i] = target[i] + axis[2][i] * dist;
               drawMarker(eye, look, cam, axis);
@@ -380,6 +457,7 @@ jobs:
                   nlohmann::json j;
                   j["master"] = gMaster.load();
                   j["lock"] = gLock.load();
+                  j["stick"] = gStick.load();
                   j["aim"] = gAim.load();
                   j["marker"] = gMarker.load();
                   j["cut"] = gCut.load();
@@ -400,9 +478,10 @@ jobs:
                   const auto j = nlohmann::json::parse(in);
                   gMaster = j.value("master", true);
                   gLock = j.value("lock", false);
+                  gStick = j.value("stick", false);
                   gAim = j.value("aim", false);
                   gMarker = j.value("marker", true);
-                  gCut = j.value("cut", false);
+                  gCut = false;
                   gCutGap = std::clamp(j.value("cutgap", 3.0f), 0.0f, 12.0f);
                   gFov = std::clamp(j.value("fov", 70.0f), 30.0f, 110.0f);
                   for (auto &s : gSettings) s.value = std::clamp(j.value(s.key, s.value.load()), s.min, s.max);
@@ -418,6 +497,7 @@ jobs:
                   const float v = std::strtof(text.c_str(), nullptr);
                   if (std::isfinite(v)) gCutGap = std::clamp(v, 0.0f, 12.0f);
               }
+              if (key == "stick") gStick = text == "true" || text == "1";
               if (key == "marker") gMarker = text == "true" || text == "1";
               if (key == "fov") {
                   const float v = std::strtof(text.c_str(), nullptr);
@@ -439,10 +519,8 @@ jobs:
                   builder.config(s.key, s.label, pl::modmenu::ConfigType::SliderFloat, std::to_string(s.value.load()),
                                  std::to_string(s.min), std::to_string(s.max), "");
               }
-              builder.config("lock", "Lock Direction", pl::modmenu::ConfigType::Toggle, gLock.load() ? "true" : "false", "", "", "");
-              builder.config("cut", "Cutaway (hide roofs and leaves)", pl::modmenu::ConfigType::Toggle, gCut.load() ? "true" : "false", "", "", "");
-              builder.config("cutgap", "Cutaway Gap (smaller cuts more)", pl::modmenu::ConfigType::SliderFloat,
-                             std::to_string(gCutGap.load()), "0", "12", "");
+              builder.config("lock", "Disable Camera Rotation", pl::modmenu::ConfigType::Toggle, gLock.load() ? "true" : "false", "", "", "");
+              builder.config("stick", "2D Joystick Movement", pl::modmenu::ConfigType::Toggle, gStick.load() ? "true" : "false", "", "", "");
               builder.config("marker", "Block Marker", pl::modmenu::ConfigType::Toggle, gMarker.load() ? "true" : "false", "", "", "");
               builder.config("aim", "Tap To Aim", pl::modmenu::ConfigType::Toggle, gAim.load() ? "true" : "false", "", "", "");
               builder.config("fov", "Marker / Aim Calibration (match game FOV)", pl::modmenu::ConfigType::SliderFloat,
@@ -629,7 +707,7 @@ jobs:
           import zipfile
           from pathlib import Path
 
-          VERSION = "0.4.0"
+          VERSION = "0.5.0"
 
 
           def make_manifest(library_name: str) -> dict:
